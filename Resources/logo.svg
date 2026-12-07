@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <!-- PB-Logo-Muster: dunkle Kachel, Symbol als Strich in der Farbe des Plugins -->
+  <rect x="4" y="4" width="248" height="248" rx="56" fill="#111111"/>
+  <rect x="4.5" y="4.5" width="247" height="247" rx="55.5" fill="none" stroke="#ffffff" stroke-opacity="0.08"/>
+  <g fill="none" stroke="#a3e635" stroke-width="12" stroke-linecap="round" stroke-linejoin="round">
+    <!-- EQ 2: Kurve mit Anhebung und Absenkung, zwei Bandpunkte -->
+    <path d="M52 140 C72 140 80 92 100 92 C120 92 124 140 140 140 C156 140 160 172 176 172 C192 172 196 140 204 140"/>
+  </g>
+  <g fill="#a3e635">
+    <circle cx="100" cy="92" r="13"/>
+    <circle cx="176" cy="172" r="13"/>
+  </g>
+</svg>
