@@ -16,6 +16,7 @@
 #include "Eq2Dsp.h"
 #include "Eq2Params.h"
 #include "Analyzer.h"
+#include "FhSmooth.h"
 #include "RangeHandle.h"
 #include <functional>
 #include <memory>
@@ -273,7 +274,8 @@ namespace eq2ui
                                                                    specC.withAlpha (0.0f), fb.getBottom()));
                 g.fillPath (fill);
                 g.setColour (specC.withAlpha (look.dark ? 0.28f : 0.30f));
-                g.strokePath (spectrumPath (Analyzer::output, sr, false), juce::PathStrokeType (1.0f));
+                g.strokePath (spectrumPath (Analyzer::output, sr, false),
+                              juce::PathStrokeType (1.2f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
             }
 
             //--- Kurven -----------------------------------------------------------------
@@ -707,30 +709,30 @@ namespace eq2ui
             // Pegel mit 4,5 dB/Okt Neigung (rosa Rauschen liegt waagrecht), -84 dB unten, 0 dB bei 34 % Höhe
             juce::Path path;
             const double nyquist = sr * 0.5;
-            float lastX = 0.0f;
-            bool started = false;
-            for (size_t i = 0; i < xs.size(); i += 2)
+            levels.clear();
+            for (size_t i = 0; i < xs.size(); ++i)
             {
                 const double hz = hzs[i];
                 if (hz >= nyquist)
                     break;
-                const double width = hz * juce::jmax (std::pow (3000.0, 4.0 / W) - 1.0, 0.06);
+                const double width = hz * 0.1;   // etwa 1/7 Oktave
                 const float db = analyzer.levelDb (s, hz, width, sr) + 4.5f * (float) std::log2 (hz / 1000.0);
-                const float y = juce::jmin (H, H - (db + 84.0f) / 84.0f * H * 0.66f);
-                if (! started)
-                {
-                    path.startNewSubPath (xs[i], closed ? H : y);
-                    if (closed)
-                        path.lineTo (xs[i], y);
-                    started = true;
-                }
-                else
-                    path.lineTo (xs[i], y);
-                lastX = xs[i];
+                levels.push_back (juce::jmin (H, H - (db + 84.0f) / 84.0f * H * 0.66f));
             }
-            if (closed && started)
+            if (levels.empty())
+                return path;
+
+            pb::smooth::gaussian (levels, 3.0f, scratch);   // Punkte liegen 2 px auseinander
+            specPts.resize (levels.size());
+            for (size_t i = 0; i < levels.size(); ++i)
+                specPts[i] = { xs[i], levels[i] };
+
+            if (closed)
+                path.startNewSubPath (specPts.front().x, H);
+            pb::smooth::addCurve (path, specPts, ! closed);
+            if (closed)
             {
-                path.lineTo (lastX, H);
+                path.lineTo (specPts.back().x, H);
                 path.closeSubPath();
             }
             return path;
@@ -742,6 +744,8 @@ namespace eq2ui
         std::function<double()> sampleRate;
         std::vector<float> xs;
         std::vector<double> hzs;
+        mutable std::vector<float> levels, scratch;
+        mutable std::vector<juce::Point<float>> specPts;
         mutable juce::Rectangle<float> scaleChip, freezeChip;
         int hovered = -1, dragging = -1;
         bool rangeHot = false, rangeDrag = false, dragHasGain = false;
@@ -1082,6 +1086,13 @@ namespace eq2ui
             layoutContent();
             tick();
             demoStill = false;
+            clock = std::make_unique<pb::smooth::FrameClock> (display, [this] (double dt)
+            {
+                if (! analyzing())
+                    return;
+                analyzer.update (dt);
+                display.repaint();
+            });
         }
 
     protected:
@@ -1122,10 +1133,6 @@ namespace eq2ui
 
         void tick() override
         {
-            const bool analyzing = juce::roundToInt (model.values.analyzer->load()) >= 1;
-            if (analyzing && ! display.frozen && ! demoStill)
-                analyzer.update();
-
             if (model.selected >= 0 && ! model.band (model.selected).used)
                 model.select (model.firstUsed());
             else if (model.selected < 0 && model.firstUsed() >= 0)
@@ -1163,12 +1170,18 @@ namespace eq2ui
                                              ? std::abs (dspRef.getDynamicOffset (b)) : 0.0f);
             }
 
-            display.repaint();
+            if (! analyzing())   // sonst zeichnet der Bildtakt
+                display.repaint();
             strip.repaint();
             deco.repaint();
         }
 
     private:
+        bool analyzing() const
+        {
+            return juce::roundToInt (model.values.analyzer->load()) >= 1 && ! display.frozen && ! demoStill;
+        }
+
         /** Welche Bauteile das Band braucht: 0 Glocke/Shelf, 1 Cut (Slope), 2 Notch/Bandpass, -1 kein Band. */
         int group() const
         {
@@ -1262,5 +1275,6 @@ namespace eq2ui
         std::array<std::unique_ptr<pro::ArcSlider>, 4> arcs;
         std::unique_ptr<pro::GlowTag> dyn, autoRel, ext;
         std::unique_ptr<pro::Pills> trigger;
+        std::unique_ptr<pb::smooth::FrameClock> clock;   // nach display, wird zuerst gelöscht
     };
 }
