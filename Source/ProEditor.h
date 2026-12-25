@@ -6,7 +6,8 @@
 //   Anzeige   füllt den ganzen Inhalt: Analyzer In (Fläche) + Out (Linie), Gesamtkurve in Akzent mit Lichtsaum und
 //             Fläche zur 0-dB-Linie, nummerierte Bandpunkte (ziehen = Frequenz/Gain, Mausrad = Q, Doppelklick ins Leere =
 //             neues Band, Rechtsklick = mehr), dynamische Bänder mit Bewegungsbereich (Rand senkrecht ziehbar = Range),
-//             Skala ±6/12/24/36 dB und Freeze als Chips oben links
+//             Skala ±6/12/24/36 dB, Freeze, Heatmap und Ansicht (Menü) als Chips oben links; ganz oben
+//             Noten und Bereichsnamen
 //   Konsole   (204 hoch) Band n · Typ, An/Aus, Löschen, Typ-Symbole, Channel, Bandauswahl 1…12 + "+",
 //             Gain als Ring (Cut/Notch/Bandpass: Frequency), Frequency und Q, Slope bei Cut-Filtern,
 //             DYNAMIC mit Range/Threshold/Attack/Release, Trigger Above/Below, AUTO REL, EXT SC
@@ -32,6 +33,101 @@ namespace eq2ui
 
     constexpr float W = 960.0f, H = (float) pro::Editor::contentH, Z = 172.0f, consoleH = 204.0f;
     constexpr float consoleTop = H - consoleH;
+
+    // Spektrum: steht auf der Oberkante der Konsole (nicht dahinter), floorDb (negativ) unten, 0 dB bei specTop
+    constexpr float specTop = 36.0f;
+    inline float specY (float db, float floorDb)    { return juce::jmin (consoleTop, specTop + db / floorDb * (consoleTop - specTop)); }
+
+    /** Notenname (C4 = Mittel-C, 261,6 Hz) und Frequenz einer MIDI-Note. */
+    inline juce::String noteName (int midi)   { return juce::MidiMessage::getMidiNoteName (midi % 12, true, false, 4) + juce::String (midi / 12 - 1); }
+    inline float noteHz (int midi)            { return (float) (440.0 * std::pow (2.0, (midi - 69) / 12.0)); }
+    inline int nearestNote (float hz)         { return juce::roundToInt (69.0 + 12.0 * std::log2 (hz / 440.0)); }
+
+    /** Farbe der Heatmap für 0..1 (leise bis laut): Violett, Magenta, Orange, helles Gelb. Hebt sich von der Kurve ab. */
+    inline juce::Colour heatColour (float t, bool dark)
+    {
+        struct Stop { float at; juce::uint32 dark, light; };
+        static const Stop stops[] = { { 0.0f,  0x003a2a8c, 0x00b9a8f0 }, { 0.25f, 0x803d2f9e, 0x70a994ee }, { 0.5f, 0xc0a02c86, 0xb0d873b8 },
+                                      { 0.75f, 0xe8ee4b4b, 0xd8f2705c }, { 0.9f,  0xf8ff9a3c, 0xf0f79a2e }, { 1.0f, 0xfffff0a8, 0xffffc414 } };
+        t = juce::jlimit (0.0f, 1.0f, t);
+        for (size_t i = 1; i < std::size (stops); ++i)
+            if (t <= stops[i].at)
+            {
+                const auto& a = stops[i - 1];
+                const auto& b = stops[i];
+                return juce::Colour (dark ? a.dark : a.light).interpolatedWith (juce::Colour (dark ? b.dark : b.light), (t - a.at) / (b.at - a.at));
+            }
+        return juce::Colour (dark ? stops[5].dark : stops[5].light);
+    }
+
+    /** Einstellungen der Anzeige, im Zustand des Plugins gespeichert (keine Host-Parameter, ändern nie den Klang). */
+    struct View
+    {
+        enum HeatPos { full = 0, top, bottom };
+        juce::ValueTree& state;
+
+        int get (const char* id, int fallback) const    { return (int) state.getProperty (id, fallback); }
+        void set (const char* id, int v)                { state.setProperty (id, v, nullptr); }
+
+        bool heat() const         { return get ("heat", 0) != 0; }
+        int heatPos() const       { return juce::jlimit (0, 2, get ("heatPos", full)); }
+        bool ruler() const        { return get ("ruler", 1) != 0; }
+        int source() const        { return juce::jlimit (0, 3, get ("specSource", 0)); }
+        int speed() const         { return juce::jlimit (0, 3, get ("specSpeed", 1)); }
+        int order() const         { return juce::jlimit (Analyzer::minOrder, Analyzer::maxOrder, get ("specOrder", Analyzer::minOrder)); }
+        float floorDb() const     { return -(float) juce::jlimit (60, 120, get ("specRange", 90)); }
+        float tilt() const        { return (float) juce::jlimit (0, 60, get ("specTilt", 45)) * 0.1f; }   // Zehntel dB je Oktave
+
+        void apply (Analyzer& a) const
+        {
+            static const float ms[][2] = { { 15.0f, 80.0f }, { 35.0f, 170.0f }, { 90.0f, 500.0f }, { 1200.0f, 1200.0f } };
+            a.setSource (source());
+            a.setSpeed (ms[speed()][0], ms[speed()][1]);
+            a.setOrder (order());
+        }
+
+        juce::PopupMenu menu (std::function<void()> changed)
+        {
+            juce::PopupMenu m;
+            const auto choice = [this, changed] (juce::PopupMenu& sub, const juce::String& text, const char* id, int value, int current)
+            {
+                sub.addItem (text, true, value == current, [this, changed, id, value] { set (id, value); changed(); });
+            };
+            const auto toggle = [this, changed, &m] (const char* key, const char* id, bool on)
+            {
+                m.addItem (pb::tr (key), true, on, [this, changed, id, on] { set (id, on ? 0 : 1); changed(); });
+            };
+            toggle ("label.heatmap", "heat", heat());
+            juce::PopupMenu pos, src, spd, res, rng, tlt;
+            choice (pos, pb::tr ("menu.heatFull"), "heatPos", full, heatPos());
+            choice (pos, pb::tr ("menu.heatTop"), "heatPos", top, heatPos());
+            choice (pos, pb::tr ("menu.heatBottom"), "heatPos", bottom, heatPos());
+            m.addSubMenu (pb::tr ("menu.heatPos"), pos);
+            toggle ("menu.ruler", "ruler", ruler());
+            m.addSectionHeader (pb::tr ("param.analyzer"));
+            choice (src, pb::tr ("choice.chan.mid"), "specSource", Analyzer::mid, source());
+            choice (src, pb::tr ("choice.chan.side"), "specSource", Analyzer::side, source());
+            choice (src, pb::tr ("menu.left"), "specSource", Analyzer::left, source());
+            choice (src, pb::tr ("menu.right"), "specSource", Analyzer::right, source());
+            m.addSubMenu (pb::tr ("menu.source"), src);
+            choice (spd, pb::tr ("menu.fast"), "specSpeed", 0, speed());
+            choice (spd, pb::tr ("menu.normal"), "specSpeed", 1, speed());
+            choice (spd, pb::tr ("menu.slow"), "specSpeed", 2, speed());
+            choice (spd, pb::tr ("menu.average"), "specSpeed", 3, speed());
+            m.addSubMenu (pb::tr ("menu.speed"), spd);
+            choice (res, pb::tr ("menu.normal"), "specOrder", 12, order());
+            choice (res, pb::tr ("choice.lpq.high"), "specOrder", 13, order());
+            choice (res, pb::tr ("choice.lpq.max"), "specOrder", 14, order());
+            m.addSubMenu (pb::tr ("menu.resolution"), res);
+            for (int d : { 60, 90, 120 })
+                choice (rng, juce::String (d) + " dB", "specRange", d, juce::roundToInt (-floorDb()));
+            m.addSubMenu (pb::tr ("menu.specRange"), rng);
+            for (int t : { 0, 15, 30, 45, 60 })
+                choice (tlt, pb::tr ("value.perOct", juce::String (t * 0.1, t % 10 == 0 ? 0 : 1)), "specTilt", t, juce::roundToInt (tilt() * 10.0f));
+            m.addSubMenu (pb::tr ("menu.tilt"), tlt);
+            return m;
+        }
+    };
 
     inline float xFor (double hz)    { return (float) ((std::log (hz) - std::log (10.0)) / std::log (3000.0) * W); }
     inline double hzFor (float x)    { return std::exp (std::log (10.0) + (double) x / W * std::log (3000.0)); }
@@ -198,6 +294,18 @@ namespace eq2ui
                         slopes.addItem (pb::tr (eq2::slopeNames()[s]), true, x.slope == s, [this, b, s] { set (eq2::id (b, "slope"), (float) s); });
                     menu.addSubMenu (pb::tr ("label.slope"), slopes);
                 }
+                juce::PopupMenu notes;
+                const int nearest = nearestNote (x.freqHz);
+                for (int octave = 0; octave <= 9; ++octave)
+                {
+                    juce::PopupMenu sub;
+                    for (int n = 12 * (octave + 1); n < 12 * (octave + 2); ++n)
+                        sub.addItem (noteName (n), noteHz (n) >= eq2::minHz && noteHz (n) <= eq2::maxHz, n == nearest,
+                                     [this, b, n] { set (eq2::id (b, "freq"), noteHz (n)); });
+                    notes.addSubMenu (noteName (12 * (octave + 1)) + " - " + noteName (12 * (octave + 2) - 1), sub, true, nullptr,
+                                      nearest / 12 == octave + 1);
+                }
+                menu.addSubMenu (pb::tr ("menu.toNote"), notes);
                 juce::PopupMenu channels;
                 for (int c = 0; c < eq2::channelNames().size(); ++c)
                     channels.addItem (pb::tr (eq2::channelNames()[c]), true, (int) x.channel == c, [this, b, c] { set (eq2::id (b, "chan"), (float) c); });
@@ -209,6 +317,7 @@ namespace eq2ui
                 menu.addItem (pb::tr (x.on ? "menu.bandOff" : "menu.bandOn"), [this, b] { toggleOn (b); });
                 menu.addItem (pb::tr ("menu.deleteBand"), [this, b] { deleteBand (b); });
             }
+            menu.setLookAndFeel (&target.getLookAndFeel());
             menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&target)
                                     .withTargetScreenArea (juce::Rectangle<int> (1, 1).withPosition (target.localPointToGlobal (pos.toInt()))));
         }
@@ -220,7 +329,7 @@ namespace eq2ui
     {
     public:
         Display (Model& m, Analyzer& a, const Eq2Dsp& d, std::function<double()> sr)
-            : model (m), analyzer (a), dsp (d), sampleRate (std::move (sr))
+            : model (m), analyzer (a), dsp (d), view { m.params.state }, sampleRate (std::move (sr))
         {
             setWantsKeyboardFocus (true);
             setMouseClickGrabsKeyboardFocus (true);
@@ -250,6 +359,12 @@ namespace eq2ui
             const auto settings = model.values.settings();
             const double sr = rate();
 
+            const int mode = juce::roundToInt (model.values.analyzer->load());
+            const bool heat = mode >= 1 && view.heat();
+            view.apply (analyzer);
+            if (heat)
+                paintHeat (g, look.dark, sr);
+
             //--- Raster ------------------------------------------------------------------
             static const double gridHz[] = { 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000 };
             for (double f : gridHz)
@@ -264,16 +379,18 @@ namespace eq2ui
             }
 
             //--- Analyzer: Eingang als Fläche, Ausgang als Linie ----------------------------
-            const int mode = juce::roundToInt (model.values.analyzer->load());
             if (mode >= 1)
             {
-                const auto specC = look.dark ? juce::Colour (0xff9aa3ae) : juce::Colour (0xff7a818a);
+                const auto specC = heat && view.heatPos() == View::full ? (look.dark ? juce::Colours::white : juce::Colour (0xff3a3f47))
+                                 : look.dark ? juce::Colour (0xff9aa3ae) : juce::Colour (0xff7a818a);
                 auto fill = spectrumPath (mode == 2 ? Analyzer::input : Analyzer::output, sr, true);
                 const auto fb = fill.getBounds();
-                g.setGradientFill (juce::ColourGradient::vertical (specC.withAlpha (look.dark ? 0.12f : 0.10f), fb.getY(),
-                                                                   specC.withAlpha (0.0f), fb.getBottom()));
+                g.setGradientFill (juce::ColourGradient::vertical (specC.withAlpha (heat && view.heatPos() == View::full ? 0.12f : look.dark ? 0.30f : 0.26f), fb.getY(),
+                                                                   specC.withAlpha (look.dark ? 0.05f : 0.04f), juce::jmax (fb.getY() + 1.0f, consoleTop)));
                 g.fillPath (fill);
-                g.setColour (specC.withAlpha (look.dark ? 0.28f : 0.30f));
+                // Linie läuft zum Boden hin aus, damit ohne Klang kein Strich stehen bleibt
+                g.setGradientFill (juce::ColourGradient::vertical (specC.withAlpha (look.dark ? 0.60f : 0.65f), consoleTop - 40.0f,
+                                                                   specC.withAlpha (0.0f), consoleTop));
                 g.strokePath (spectrumPath (Analyzer::output, sr, false),
                               juce::PathStrokeType (1.2f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
             }
@@ -432,20 +549,27 @@ namespace eq2ui
                                juce::Justification::centredRight);
             }
 
+            if (view.ruler())
+                paintRuler (g, T);
+
             //--- Chips oben ---------------------------------------------------------------
+            const float chipY = chipTop();
             const auto cf = pro::font (11.5f, pro::Weight::bold, 0.0f, true);
-            scaleChip = capsule (&g, { 14.0f, 12.0f }, pb::tr ("label.viewRange", juce::roundToInt (R)), 24.0f, 10.0f, cf, T.ctrl, T.line2, T.text);
-            freezeChip = capsule (&g, { scaleChip.getRight() + 6.0f, 12.0f }, pb::tr ("label.freeze"), 24.0f, 10.0f, cf,
+            scaleChip = capsule (&g, { 14.0f, chipY }, pb::tr ("label.viewRange", juce::roundToInt (R)), 24.0f, 10.0f, cf, T.ctrl, T.line2, T.text);
+            freezeChip = capsule (&g, { scaleChip.getRight() + 6.0f, chipY }, pb::tr ("label.freeze"), 24.0f, 10.0f, cf,
                                   frozen ? look.A (0.16f) : T.ctrl, frozen ? acc : T.line2,
                                   frozen ? (look.dark ? acc : T.text) : T.muted);
+            heatChip = capsule (&g, { freezeChip.getRight() + 6.0f, chipY }, pb::tr ("label.heatmap"), 24.0f, 10.0f, cf,
+                                heat ? look.A (0.16f) : T.ctrl, heat ? acc : T.line2, heat ? (look.dark ? acc : T.text) : T.muted);
+            viewChip = capsule (&g, { heatChip.getRight() + 6.0f, chipY }, pb::tr ("label.view"), 24.0f, 10.0f, cf, T.ctrl, T.line2, T.muted);
             if (soloed >= 0)
-                capsule (&g, { freezeChip.getRight() + 6.0f, 12.0f }, pb::tr ("label.soloBand", soloed + 1), 24.0f, 10.0f, cf,
+                capsule (&g, { viewChip.getRight() + 6.0f, chipY }, pb::tr ("label.soloBand", soloed + 1), 24.0f, 10.0f, cf,
                          look.A (0.16f), acc, look.dark ? acc : T.text);
 
             const auto hf = pro::font (11.5f, pro::Weight::semiBold, 0.0f, true);
             const auto hint = pb::tr ("hint.display");
             const float hw = std::ceil (pro::textWidth (hf, hint) + 18.0f);
-            capsule (&g, { W - 14.0f - hw, 12.0f }, hint, 22.0f, 9.0f, hf, T.ctrl, juce::Colours::transparentBlack, T.muted);
+            capsule (&g, { W - (view.ruler() ? 56.0f : 14.0f) - hw, chipY }, hint, 22.0f, 9.0f, hf, T.ctrl, juce::Colours::transparentBlack, T.muted);
         }
 
         //--- Maus --------------------------------------------------------------------
@@ -478,6 +602,23 @@ namespace eq2ui
             {
                 frozen = ! frozen;
                 repaint();
+                return;
+            }
+            if (heatChip.contains (e.position) && ! e.mods.isPopupMenu())
+            {
+                const bool on = ! view.heat();
+                view.set ("heat", on ? 1 : 0);
+                if (on && juce::roundToInt (model.values.analyzer->load()) == 0)   // ohne Analyzer gäbe es nichts zu sehen
+                    model.set ("analyzer", 2.0f);
+                repaint();
+                return;
+            }
+            if (viewChip.contains (e.position) || heatChip.contains (e.position))
+            {
+                auto menu = view.menu ([safe = juce::Component::SafePointer<Display> (this)] { if (safe != nullptr) safe->repaint(); });
+                menu.setLookAndFeel (&getLookAndFeel());
+                menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (this)
+                                    .withTargetScreenArea (localAreaToGlobal (viewChip.toNearestInt())));
                 return;
             }
 
@@ -567,7 +708,8 @@ namespace eq2ui
 
         void mouseDoubleClick (const juce::MouseEvent& e) override
         {
-            if (e.mods.isPopupMenu() || scaleChip.contains (e.position) || freezeChip.contains (e.position))
+            if (e.mods.isPopupMenu() || scaleChip.contains (e.position) || freezeChip.contains (e.position)
+                || heatChip.contains (e.position) || viewChip.contains (e.position))
                 return;
             if (onRange (e.position))
             {
@@ -704,20 +846,91 @@ namespace eq2ui
             return best;
         }
 
+        float chipTop() const   { return view.ruler() ? 34.0f : 12.0f; }
+
+        /** Heatmap: je Frequenz ein senkrechter Strich, die Farbe zeigt den Pegel. Ganze Fläche (unter der Klangkurve
+            kräftiger) oder als Streifen oben bzw. unten. */
+        void paintHeat (juce::Graphics& g, bool dark, double sr)
+        {
+            constexpr int columns = 1920;   // zwei je Design-Pixel, damit einzelne Töne schmal bleiben
+            if (heatRow.isNull())
+            {
+                heatRow = juce::Image (juce::Image::ARGB, columns, 1, true, juce::SoftwareImageType());
+                for (int i = 0; i <= columns; ++i)
+                    heatHz.push_back (hzFor ((float) i * W / (float) columns));
+            }
+            const auto stream = Analyzer::output;
+            const float floorDb = view.floorDb(), tilt = view.tilt(), lo = floorDb * 0.78f, hi = -20.0f;
+            {
+                juce::Image::BitmapData row (heatRow, juce::Image::BitmapData::writeOnly);
+                for (int i = 0; i < columns; ++i)
+                {
+                    const double a = heatHz[(size_t) i], b = heatHz[(size_t) i + 1];
+                    const float db = b >= sr * 0.5 ? -200.0f
+                                                   : analyzer.peakDb (stream, a, b, sr) + tilt * (float) std::log2 (a / 1000.0);
+                    row.setPixelColour (i, 0, heatColour ((db - lo) / (hi - lo), dark));
+                }
+            }
+
+            const juce::Graphics::ScopedSaveState save (g);
+            const auto draw = [&] (juce::Rectangle<float> r, float alpha)
+            {
+                g.setOpacity (alpha);
+                g.drawImage (heatRow, r, juce::RectanglePlacement::stretchToFit);
+            };
+            switch (view.heatPos())
+            {
+                case View::top:     draw ({ 0.0f, chipTop() + 30.0f, W, 26.0f }, 0.95f); break;
+                case View::bottom:  draw ({ 0.0f, consoleTop - 44.0f, W, 26.0f }, 0.95f); break;
+                default:
+                    draw ({ 0.0f, 0.0f, W, consoleTop }, dark ? 0.58f : 0.50f);
+                    g.reduceClipRegion (spectrumPath (stream, sr, true));
+                    draw ({ 0.0f, 0.0f, W, consoleTop }, dark ? 0.50f : 0.45f);
+                    break;
+            }
+        }
+
+        /** Ganz oben: Oktaven (C1..C10) und darunter die Namen der Frequenzbereiche. */
+        static void paintRuler (juce::Graphics& g, const pro::Tokens& T)
+        {
+            const auto f = pro::font (9.5f, pro::Weight::semiBold, 0.0f, true);
+            const float h = pro::lineHeight (9.5f);
+            for (int octave = 0; octave <= 10; ++octave)
+            {
+                const float x = xFor (noteHz (12 * (octave + 1)));
+                g.setColour (T.line2);
+                g.fillRect (juce::Rectangle<float> (x - 0.5f, 0.0f, 1.0f, 13.0f));
+                pro::drawText (g, noteName (12 * (octave + 1)), { x + 4.0f, 1.0f, 30.0f, h }, f, T.muted, juce::Justification::centredLeft);
+            }
+            struct Region { float lo, hi; const char* key; };
+            static const Region regions[] = { { 20, 60, "region.sub" }, { 60, 250, "region.bass" }, { 250, 500, "region.lowMid" },
+                                              { 500, 2000, "region.mid" }, { 2000, 4000, "region.highMid" }, { 4000, 6000, "region.presence" },
+                                              { 6000, 20000, "region.treble" } };
+            const auto rf = pro::font (9.0f, pro::Weight::bold, 0.06f);
+            for (const auto& r : regions)
+            {
+                const juce::Rectangle<float> box (xFor (r.lo) + 1.0f, 14.0f, xFor (r.hi) - xFor (r.lo) - 2.0f, 14.0f);
+                g.setColour (T.ctrl);
+                g.fillRoundedRectangle (box, 3.0f);
+                pro::drawText (g, pro::upper (pb::tr (r.key)), box, rf, T.muted);
+            }
+        }
+
         juce::Path spectrumPath (Analyzer::Stream s, double sr, bool closed) const
         {
-            // Pegel mit 4,5 dB/Okt Neigung (rosa Rauschen liegt waagrecht), -84 dB unten, 0 dB bei 34 % Höhe
+            // Pegel mit Neigung (3 dB/Okt: rosa Rauschen liegt waagrecht), Höhe siehe specY
             juce::Path path;
             const double nyquist = sr * 0.5;
             levels.clear();
+            const float floorDb = view.floorDb(), tilt = view.tilt();
             for (size_t i = 0; i < xs.size(); ++i)
             {
                 const double hz = hzs[i];
                 if (hz >= nyquist)
                     break;
                 const double width = hz * 0.1;   // etwa 1/7 Oktave
-                const float db = analyzer.levelDb (s, hz, width, sr) + 4.5f * (float) std::log2 (hz / 1000.0);
-                levels.push_back (juce::jmin (H, H - (db + 84.0f) / 84.0f * H * 0.66f));
+                const float db = analyzer.levelDb (s, hz, width, sr) + tilt * (float) std::log2 (hz / 1000.0);
+                levels.push_back (specY (db, floorDb));
             }
             if (levels.empty())
                 return path;
@@ -728,11 +941,11 @@ namespace eq2ui
                 specPts[i] = { xs[i], levels[i] };
 
             if (closed)
-                path.startNewSubPath (specPts.front().x, H);
+                path.startNewSubPath (specPts.front().x, consoleTop);
             pb::smooth::addCurve (path, specPts, ! closed);
             if (closed)
             {
-                path.lineTo (specPts.back().x, H);
+                path.lineTo (specPts.back().x, consoleTop);
                 path.closeSubPath();
             }
             return path;
@@ -741,12 +954,15 @@ namespace eq2ui
         Model& model;
         Analyzer& analyzer;
         const Eq2Dsp& dsp;
+        View view;
         std::function<double()> sampleRate;
+        juce::Image heatRow;
+        std::vector<double> heatHz;
         std::vector<float> xs;
         std::vector<double> hzs;
         mutable std::vector<float> levels, scratch;
         mutable std::vector<juce::Point<float>> specPts;
-        mutable juce::Rectangle<float> scaleChip, freezeChip;
+        mutable juce::Rectangle<float> scaleChip, freezeChip, heatChip, viewChip;
         int hovered = -1, dragging = -1;
         bool rangeHot = false, rangeDrag = false, dragHasGain = false;
         juce::Point<float> dragStart, dragOffset;

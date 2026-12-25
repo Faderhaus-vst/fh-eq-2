@@ -3,6 +3,7 @@
 // Gemessen wird mit Sinustönen (Goertzel, Ausgang/Eingang im eingeschwungenen Teil) und verglichen mit
 // unabhängigen Sollkurven: den analogen Prototypen (RBJ-Glocke/-Shelf, Notch, Bandpass, Butterworth),
 // über die Bilinear-Transformation vorverzerrt - also nicht mit den Formeln der DSP-Klasse selbst.
+#include "Analyzer.h"
 #include "Eq2Dsp.h"
 #include "LinearPhase.h"
 #include "RangeHandle.h"
@@ -186,6 +187,43 @@ int main()
             for (int i = 0; i < in.getNumSamples(); ++i)
                 diff = juce::jmax (diff, std::abs (out.getSample (ch, i) - in.getSample (ch, i)));
         r.check (diff < 1.0e-6f, T ("ohne Bänder: Signal unverändert (max. Differenz ") + juce::String (diff, 9) + ")");
+    }
+
+    //--- Analyzer: Quelle, Pegel und Auflösung ------------------------------------------------
+    {
+        // links 1 kHz mit 0,5 (-6 dB), rechts 3 kHz mit 0,25 (-12 dB)
+        juce::AudioBuffer<float> x (2, 1 << 15);
+        for (int i = 0; i < x.getNumSamples(); ++i)
+        {
+            x.setSample (0, i, 0.5f * (float) std::sin (2.0 * pi * 1000.0 * i / sr));
+            x.setSample (1, i, 0.25f * (float) std::sin (2.0 * pi * 3000.0 * i / sr));
+        }
+        const auto level = [&] (int source, int order, double hz)
+        {
+            auto a = std::make_unique<Analyzer>();
+            a->setSource (source);
+            a->setOrder (order);
+            a->push (Analyzer::output, x);
+            a->update (10.0);   // langer Schritt: sofort auf dem Zielwert
+            return a->peakDb (Analyzer::output, hz * 0.99, hz * 1.01, sr);
+        };
+        const auto isNear = [] (float v, float want) { return std::abs (v - want) < 1.5f; };
+        for (int order = Analyzer::minOrder; order <= Analyzer::maxOrder; ++order)
+            r.check (isNear (level (Analyzer::left, order, 1000.0), -6.0f) && level (Analyzer::left, order, 3000.0) < -80.0f
+                         && isNear (level (Analyzer::right, order, 3000.0), -12.0f) && level (Analyzer::right, order, 1000.0) < -80.0f
+                         && isNear (level (Analyzer::mid, order, 1000.0), -12.0f) && isNear (level (Analyzer::side, order, 3000.0), -18.0f),
+                     T ("Analyzer: Mitte/Seite/Links/Rechts mit richtigem Pegel, FFT 2^") + juce::String (order));
+
+        for (int i = 0; i < x.getNumSamples(); ++i)   // zwei Basstöne, 40 und 50 Hz
+            for (int ch = 0; ch < 2; ++ch)
+                x.setSample (ch, i, 0.25f * (float) (std::sin (2.0 * pi * 40.0 * i / sr) + std::sin (2.0 * pi * 50.0 * i / sr)));
+        const float dip = level (Analyzer::mid, 14, 40.0) - level (Analyzer::mid, 14, 45.0);
+        r.check (dip > 6.0f, T ("Analyzer: höchste Auflösung trennt 40 und 50 Hz (Senke ") + juce::String (dip, 1) + " dB)");
+
+        x.makeCopyOf (juce::AudioBuffer<float> (1, 1 << 15));   // mono: Seite ist still, kein Zugriff auf Kanal 2
+        x.clear();
+        x.setSample (0, 1 << 14, 1.0f);
+        r.check (level (Analyzer::side, 12, 1000.0) < -100.0f, "Analyzer: Mono hat keine Seite");
     }
 
     //--- Latenz 0 --------------------------------------------------------------------------------

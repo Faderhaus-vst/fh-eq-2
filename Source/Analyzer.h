@@ -4,19 +4,39 @@
 #include <juce_dsp/juce_dsp.h>
 #include "FhSmooth.h"
 #include <array>
+#include <atomic>
+#include <memory>
 #include <vector>
 
 /** Spektrum-Analyzer für die Anzeige: der Audio-Thread schiebt Mono-Samples in eine sperrfreie Warteschlange,
-    die GUI holt sie ab und rechnet die FFT (4096 Punkte, Hann-Fenster). Zwei Ströme: Eingang und Ausgang.
+    die GUI holt sie ab und rechnet die FFT (4096 bis 16384 Punkte, Hann-Fenster). Zwei Ströme: Eingang und Ausgang.
     Ein Vollaussteuerungs-Sinus liest 0 dBFS. Der Audio-Thread rechnet nichts außer dem Kopieren. */
 class Analyzer
 {
 public:
     enum Stream { input = 0, output = 1 };
-    static constexpr int fftOrder = 12, fftSize = 1 << fftOrder, numBins = fftSize / 2 + 1;
+    enum Source { mid = 0, side, left, right };   // was angezeigt wird (Reihenfolge wird gespeichert)
+    static constexpr int minOrder = 12, maxOrder = 14;
 
-    Analyzer()
+    Analyzer()   { setOrder (minOrder); }
+
+    //--- Einstellungen (GUI-Thread) ---------------------------------------------------------
+    void setSource (int s) noexcept             { source.store (juce::jlimit (0, 3, s), std::memory_order_relaxed); }
+    void setSpeed (float upMs, float downMs)    { riseMs = upMs; fallMs = downMs; }
+
+    /** FFT-Größe 2^order: höher trennt Töne im Bass besser, reagiert aber träger. */
+    void setOrder (int newOrder)
     {
+        newOrder = juce::jlimit (minOrder, maxOrder, newOrder);
+        if (newOrder == order)
+            return;
+        order = newOrder;
+        fftSize = 1 << order;
+        numBins = fftSize / 2 + 1;
+        fft = std::make_unique<juce::dsp::FFT> (order);
+        ringPos = { 0, 0 };
+        window.clear();
+        fftData.clear();
         for (int s = 0; s < 2; ++s)
         {
             ring[(size_t) s].assign ((size_t) fftSize, 0.0f);
@@ -47,17 +67,18 @@ public:
         int start1, size1, start2, size2;
         f.prepareToWrite (n, start1, size1, start2, size2);
         const int channels = juce::jmin (2, buffer.getNumChannels());
-        const float g = 1.0f / (float) channels;
+        const int what = source.load (std::memory_order_relaxed);
+        const float half = channels > 1 ? 0.5f : 1.0f;
+        const float gl = what == right && channels > 1 ? 0.0f : what == left || what == right ? 1.0f : what == side && channels < 2 ? 0.0f : half;
+        const float gr = channels < 2 || what == left ? 0.0f : what == right ? 1.0f : what == side ? -half : half;
         auto* dest = queue[(size_t) s].data();
 
         const auto copy = [&] (int from, int destStart, int count)
         {
             for (int i = 0; i < count; ++i)
             {
-                float sum = 0.0f;
-                for (int ch = 0; ch < channels; ++ch)
-                    sum += buffer.getSample (ch, from + i);
-                dest[destStart + i] = sum * g;
+                dest[destStart + i] = gl * buffer.getSample (0, from + i)
+                                    + (channels > 1 ? gr * buffer.getSample (1, from + i) : 0.0f);
             }
         };
         copy (0, start1, size1);
@@ -69,7 +90,7 @@ public:
     /** Neue Samples abholen und Spektren aktualisieren (je Bild aufrufen, dt = Sekunden seit dem letzten Aufruf). */
     void update (double dt = 1.0 / 30.0)
     {
-        const float up = pb::smooth::approach (dt, 35.0f), down = pb::smooth::approach (dt, 170.0f);
+        const float up = pb::smooth::approach (dt, riseMs), down = pb::smooth::approach (dt, fallMs);
         for (int s = 0; s < 2; ++s)
         {
             auto& f = fifo[(size_t) s];
@@ -90,7 +111,7 @@ public:
                 for (int i = 0; i < fftSize; ++i)
                     fftData[(size_t) i] = r[(size_t) ((ringPos[(size_t) s] + i) % fftSize)] * window[(size_t) i];
                 std::fill (fftData.begin() + fftSize, fftData.end(), 0.0f);
-                fft.performFrequencyOnlyForwardTransform (fftData.data(), true);
+                fft->performFrequencyOnlyForwardTransform (fftData.data(), true);
                 for (int k = 0; k < numBins; ++k)
                     goal[(size_t) k] = juce::Decibels::gainToDecibels (fftData[(size_t) k] * normalise, -150.0f);
             }
@@ -138,6 +159,15 @@ public:
         return curve + mix * (mean - curve);
     }
 
+    /** Lautester Bin zwischen loHz und hiHz (dBFS); liegen die Bins weiter auseinander, eine weiche Kurve durch sie.
+        Für die Heatmap: einzelne Töne bleiben schmale Linien. */
+    float peakDb (Stream s, double loHz, double hiHz, double sampleRate) const
+    {
+        const auto& sm = smoothed[(size_t) s];
+        const double toBin = fftSize / sampleRate;
+        return pb::smooth::peakAt (sm.data(), numBins, (float) (0.5 * (loHz + hiHz) * toBin), (float) (loHz * toBin), (float) (hiHz * toBin));
+    }
+
 private:
     /** Präfixsummen der Leistung, damit das Mittel über jede Breite ein Handgriff ist. */
     void updateSums (int s)
@@ -159,7 +189,10 @@ private:
     std::array<juce::AbstractFifo, 2> fifo { juce::AbstractFifo (1 << 15), juce::AbstractFifo (1 << 15) };
     std::array<std::array<float, 1 << 15>, 2> queue {};
 
-    juce::dsp::FFT fft { fftOrder };
+    int order = 0, fftSize = 0, numBins = 0;
+    std::unique_ptr<juce::dsp::FFT> fft;
+    std::atomic<int> source { mid };
+    float riseMs = 35.0f, fallMs = 170.0f;
     std::array<std::vector<float>, 2> ring, smoothed, target;
     std::array<std::vector<double>, 2> sums;
     std::array<double, 2> idle { 1.0, 1.0 };
